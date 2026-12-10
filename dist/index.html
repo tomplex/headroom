@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Gauge</title>
+<title>Headroom</title>
 <style>
   :root { color-scheme: light dark; --fg: #1c1c1e; --dim: #6e6e73; --bg: #f5f5f7; --track: #d9d9de; --ok: #2f9e5b; --warn: #c98a00; --bad: #d1372f; }
   @media (prefers-color-scheme: dark) { :root { --fg: #f2f2f7; --dim: #98989f; --bg: #1c1c1e; --track: #3a3a3c; --ok: #3ecf7a; --warn: #f0b429; --bad: #ff5f56; } }
@@ -11,6 +11,8 @@
   .meter { margin-bottom: 8px; cursor: pointer; }
   .pinned b::before { content: "● "; color: var(--ok); }
   footer { margin-top: 12px; color: var(--dim); font-size: 11px; }
+  .next { margin-bottom: 10px; font-weight: 600; }
+  .problem { color: var(--warn); font-size: 11px; margin-bottom: 6px; }
   .stale { opacity: .5; }
   .row { display: flex; justify-content: space-between; gap: 8px; }
   .row b { font-weight: 500; }
@@ -45,7 +47,8 @@ function note(key, m, now) {
 function section(title, id, usage, pins, now) {
   const out = [el("h2")];
   out[0].append(el("span", "", title));
-  if (!usage.available) return out.concat(el("div", "none", "no reading"));
+  if (usage.problem) out.push(el("div", "problem", usage.problem));
+  if (!usage.available) return usage.problem ? out : out.concat(el("div", "none", "no reading yet"));
   const stale = now - usage.fetched_at > STALE_S;
   if (stale) out[0].append(el("small", "", `as of ${clock(usage.fetched_at)}`));
   for (const [key, m] of Object.entries(usage.meters)) {
@@ -64,12 +67,21 @@ async function draw() {
   let data;
   try { data = await (await fetch("/usage")).json(); } catch { return; }
   const now = Date.now() / 1000;
-  const pins = new Set(data.pins);
-  const nodes = data.accounts.flatMap(a => section(`Claude ${a.label}`, a.id, data.claude[a.id], pins, now));
+  const pins = new Set(data.pins), nodes = [];
+  if (data.next && data.accounts.length > 1) {
+    const label = data.accounts.find(a => a.id === data.next.account).label;
+    const text = data.next.walled_until ? `All walled · ${label} is back ${until(data.next.walled_until, now)}` : `Start new work on ${label}`;
+    nodes.push(el("div", "next", text + (data.next.fable_walled ? " · Fable is walled there" : "")));
+  }
+  nodes.push(...data.accounts.flatMap(a => section(`Claude ${a.label}`, a.id, data.claude[a.id], pins, now)));
   if (data.antigravity.available) nodes.push(...section("Gemini", "antigravity", data.antigravity, pins, now));
   nodes.push(el("footer", "", "Click a meter to show it in the menu bar."));
   document.body.replaceChildren(...nodes);
+  const height = document.body.offsetHeight;
+  if (height !== shownHeight) fetch(`/height?px=${shownHeight = height}`, { method: "POST" });
 }
+let shownHeight = 0;
+addEventListener("focus", () => { shownHeight = 0; draw(); });
 draw();
 setInterval(draw, 5000);
 </script>

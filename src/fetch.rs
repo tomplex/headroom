@@ -1,7 +1,7 @@
 //! Impure: credentials, the two provider fetches, the sample store, and the
 //! Hub that holds the last reading per account.
 
-use crate::meters::{attach_projections, parse_antigravity, parse_plan_usage, tray_part, AccountUsage};
+use crate::meters::{attach_projections, crossings, next_up, parse_antigravity, parse_plan_usage, tray_part, AccountUsage};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -81,17 +81,17 @@ pub fn keychain_item(config_dir: &str) -> String {
     format!("Claude Code-credentials-{hex}")
 }
 
-/// None when missing or expired: never refreshed here, any running Claude
-/// Code session keeps it fresh.
-fn oauth_token(config_dir: &str) -> Option<String> {
+/// The token is never refreshed here: a running Claude Code session keeps it
+/// fresh, so an account nobody has used lately reads as expired.
+fn oauth_token(config_dir: &str) -> Result<String, &'static str> {
     let mut cmd = Command::new("security");
     cmd.args(["find-generic-password", "-s", &keychain_item(config_dir), "-w"]);
-    let creds: Value = serde_json::from_str(&run(cmd, 5).ok()?).ok()?;
-    let oauth = creds.get("claudeAiOauth")?;
-    if oauth.get("expiresAt")?.as_f64()? / 1000.0 <= now() {
-        return None;
+    let creds = run(cmd, 5).ok().and_then(|out| serde_json::from_str::<Value>(&out).ok());
+    let oauth = creds.as_ref().and_then(|c| c.get("claudeAiOauth")).ok_or("not signed in: run claude on this account")?;
+    if oauth.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0 <= now() {
+        return Err("sign-in expired: run claude on this account");
     }
-    Some(oauth.get("accessToken")?.as_str()?.to_string())
+    oauth.get("accessToken").and_then(Value::as_str).map(str::to_string).ok_or("not signed in: run claude on this account")
 }
 
 fn user_agent() -> &'static str {
@@ -114,24 +114,17 @@ fn user_agent() -> &'static str {
     })
 }
 
-fn fetch_claude(config_dir: &str) -> Option<AccountUsage> {
-    let Some(token) = oauth_token(config_dir) else {
-        eprintln!("gauge: no valid OAuth token in keychain ({})", keychain_item(config_dir));
-        return None;
-    };
+/// Err is the reason in words for the panel.
+fn fetch_claude(config_dir: &str) -> Result<AccountUsage, String> {
+    let token = oauth_token(config_dir)?;
     let resp = ureq::get(USAGE_URL)
         .set("Authorization", &format!("Bearer {token}"))
         .set("anthropic-beta", "oauth-2025-04-20")
         .set("User-Agent", user_agent())
         .timeout(Duration::from_secs(10))
         .call();
-    match resp.map_err(|e| e.to_string()).and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string())) {
-        Ok(data) => Some(parse_plan_usage(&data)),
-        Err(e) => {
-            eprintln!("gauge: plan usage fetch failed: {e}");
-            None
-        }
-    }
+    let data = resp.map_err(|e| e.to_string()).and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string()));
+    data.map(|d| parse_plan_usage(&d)).map_err(|e| format!("fetch failed: {e}"))
 }
 
 /// The meters, unavailable when agy is not installed (nothing to show), or
@@ -142,16 +135,16 @@ fn fetch_antigravity() -> Option<AccountUsage> {
     // Not argv0 `agy`: periscope takes a process of that name under a pane for
     // an Antigravity agent. --log-file before the subcommand (agy rejects it
     // after) keeps each call from leaving a log file in agy's state dir.
-    cmd.arg0("gauge-agy-usage").args(["--log-file", "/dev/null", "usage", "--json"]);
+    cmd.arg0("headroom-agy-usage").args(["--log-file", "/dev/null", "usage", "--json"]);
     let parsed = run(cmd, 20).and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string()));
     match parsed.map(|data| parse_antigravity(&data)) {
         Ok(usage) if usage.available => Some(usage),
         Ok(_) => {
-            eprintln!("gauge: antigravity usage: unrecognised output");
+            eprintln!("headroom: antigravity usage: unrecognised output");
             None
         }
         Err(e) => {
-            eprintln!("gauge: antigravity usage fetch failed: {e}");
+            eprintln!("headroom: antigravity usage fetch failed: {e}");
             None
         }
     }
@@ -160,7 +153,16 @@ fn fetch_antigravity() -> Option<AccountUsage> {
 #[derive(Default)]
 struct Slot {
     next_at: f64,
+    tried_at: f64,
     data: Option<AccountUsage>,
+    problem: Option<String>,
+}
+
+impl Slot {
+    /// The last good reading, carrying the newest failure's reason.
+    fn reading(&self) -> AccountUsage {
+        AccountUsage { problem: self.problem.clone(), ..self.data.clone().unwrap_or_default() }
+    }
 }
 
 pub struct Hub {
@@ -170,6 +172,8 @@ pub struct Hub {
     antigravity: Mutex<Slot>,
     // "account/meter" keys shown in the menu bar; pins.json beside the db.
     pins: Mutex<Vec<String>>,
+    // Notification texts waiting for the ticker to show them.
+    notices: Mutex<Vec<String>>,
     // One provider call at a time: the ticker and POST /refresh never race a
     // duplicate into an endpoint that 429s readily.
     fetching: Mutex<()>,
@@ -177,13 +181,13 @@ pub struct Hub {
 
 impl Hub {
     pub fn open() -> Hub {
-        let dir = home().join(".config/gauge");
-        std::fs::create_dir_all(&dir).expect("create ~/.config/gauge");
+        let dir = home().join(".config/headroom");
+        std::fs::create_dir_all(&dir).expect("create ~/.config/headroom");
         let accounts = match std::fs::read_to_string(dir.join("accounts.json")) {
-            Ok(text) => serde_json::from_str(&text).expect("~/.config/gauge/accounts.json: [{id, label, config_dir}]"),
+            Ok(text) => serde_json::from_str(&text).expect("~/.config/headroom/accounts.json: [{id, label, config_dir}]"),
             Err(_) => vec![Account { id: "default".into(), label: "A".into(), config_dir: String::new() }],
         };
-        let db = Connection::open(dir.join("gauge.db")).expect("open gauge.db");
+        let db = Connection::open(dir.join("headroom.db")).expect("open headroom.db");
         // Unrounded utilization per meter per fetch, so slopes are not
         // quantized; account is in the key or two subscriptions' series
         // interleave into one slope.
@@ -201,14 +205,15 @@ impl Hub {
             pins: Mutex::new(pins.unwrap_or_default()),
             db: Mutex::new(db),
             claude: Mutex::default(),
+            notices: Mutex::default(),
             antigravity: Mutex::default(),
             fetching: Mutex::new(()),
         }
     }
 
     /// Fetch one Claude account now. Returns its newest reading, which is the
-    /// previous one when the fetch failed: compare fetched_at.
-    pub fn refresh(&self, acct: &Account) -> Option<AccountUsage> {
+    /// previous one (with `problem` set) when the fetch failed.
+    pub fn refresh(&self, acct: &Account) -> AccountUsage {
         let _one = self.fetching.lock().unwrap();
         let fetched = fetch_claude(&acct.config_dir).map(|mut usage| {
             let at = now();
@@ -231,11 +236,34 @@ impl Hub {
         });
         let mut cache = self.claude.lock().unwrap();
         let slot = cache.entry(acct.id.clone()).or_default();
-        slot.next_at = now() + if fetched.is_some() { REFRESH_S } else { RETRY_S };
-        if fetched.is_some() {
-            slot.data = fetched;
+        slot.tried_at = now();
+        slot.next_at = slot.tried_at + if fetched.is_ok() { REFRESH_S } else { RETRY_S };
+        match fetched {
+            Ok(usage) => {
+                let crossed = slot.data.iter().flat_map(|prev| crossings(prev, &usage));
+                self.notices.lock().unwrap().extend(crossed.map(|text| format!("Claude {}: {text}", acct.label)));
+                (slot.data, slot.problem) = (Some(usage), None);
+            }
+            Err(problem) => slot.problem = Some(problem),
         }
-        slot.data.clone()
+        slot.reading()
+    }
+
+    /// Notification texts raised since the last call.
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut self.notices.lock().unwrap())
+    }
+
+    /// Make every reading not attempted in the last minute due now: the panel
+    /// was opened, and a five-minute-old number is not what it should show.
+    pub fn nudge(&self) {
+        let stale = |slot: &mut Slot| {
+            if now() - slot.tried_at > 60.0 {
+                slot.next_at = 0.0;
+            }
+        };
+        self.claude.lock().unwrap().values_mut().for_each(stale);
+        stale(&mut self.antigravity.lock().unwrap());
     }
 
     /// Refresh whatever is due.
@@ -250,7 +278,8 @@ impl Hub {
             let _one = self.fetching.lock().unwrap();
             let fetched = fetch_antigravity();
             let mut slot = self.antigravity.lock().unwrap();
-            slot.next_at = now() + if fetched.is_some() { REFRESH_S } else { RETRY_S };
+            slot.tried_at = now();
+            slot.next_at = slot.tried_at + if fetched.is_some() { REFRESH_S } else { RETRY_S };
             if let Some(mut usage) = fetched {
                 usage.fetched_at = usage.available.then(|| now() as i64);
                 slot.data = Some(usage);
@@ -262,12 +291,13 @@ impl Hub {
     /// unavailable instead of dropping its key.
     pub fn snapshot(&self) -> Value {
         let cache = self.claude.lock().unwrap();
-        let claude: serde_json::Map<String, Value> = self
-            .accounts
-            .iter()
-            .map(|a| (a.id.clone(), json!(cache.get(&a.id).and_then(|s| s.data.clone()).unwrap_or_default())))
-            .collect();
+        let reading = |id: &str| cache.get(id).map(Slot::reading).unwrap_or_default();
+        let claude: serde_json::Map<String, Value> =
+            self.accounts.iter().map(|a| (a.id.clone(), json!(reading(&a.id)))).collect();
+        let readings: Vec<_> =
+            self.accounts.iter().map(|a| (a.id.as_str(), cache.get(&a.id).and_then(|s| s.data.as_ref()))).collect();
         json!({
+            "next": next_up(&readings, now() as i64),
             "accounts": self.accounts,
             "claude": claude,
             "antigravity": self.antigravity.lock().unwrap().data.clone().unwrap_or_default(),
@@ -283,7 +313,7 @@ impl Hub {
             Some(i) => drop(pins.remove(i)),
             None => pins.push(key),
         }
-        let _ = std::fs::write(home().join(".config/gauge/pins.json"), serde_json::to_string(&*pins).unwrap());
+        let _ = std::fs::write(home().join(".config/headroom/pins.json"), serde_json::to_string(&*pins).unwrap());
     }
 
     /// Menu-bar text: each Claude account's pinned meters, else its highest

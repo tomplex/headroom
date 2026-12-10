@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Gauge",
+  "productName": "Headroom",
   "version": "0.1.0",
-  "identifier": "com.tom.gauge",
+  "identifier": "com.tom.headroom",
   "build": {
     "frontendDist": "./dist"
   },

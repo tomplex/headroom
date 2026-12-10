@@ -5,17 +5,28 @@ mod meters;
 
 use fetch::Hub;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{PhysicalPosition, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{LogicalSize, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tiny_http::{Header, Method, Response, Server};
 
 const ADDR: &str = "127.0.0.1:17380";
 const PANEL: &str = include_str!("../dist/index.html");
 
+const WIDTH: f64 = 340.0;
+
 static HIDDEN_AT_MS: AtomicU64 = AtomicU64::new(0);
+static PANEL_WINDOW: OnceLock<WebviewWindow> = OnceLock::new();
+
+/// The text goes in as an argument, never into the script: meter labels come
+/// from the provider's response.
+fn notify(text: &str) {
+    // shortcut: banners are attributed to Script Editor; a native notification API when that matters.
+    let script = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"Headroom\"", "-e", "end run"];
+    let _ = std::process::Command::new("osascript").args(script).arg(text).status();
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
@@ -33,8 +44,7 @@ fn serve(server: Server, hub: &Hub) {
                 let id = param("account");
                 match hub.accounts.iter().find(|a| Some(a.id.as_str()) == id) {
                     Some(acct) => {
-                        let usage = hub.refresh(acct).unwrap_or_default();
-                        (200, "application/json", serde_json::to_string(&usage).unwrap())
+                        (200, "application/json", serde_json::to_string(&hub.refresh(acct)).unwrap())
                     }
                     None => (404, "text/plain", "unknown account".to_string()),
                 }
@@ -45,6 +55,14 @@ fn serve(server: Server, hub: &Hub) {
                     (200, "application/json", hub.snapshot().to_string())
                 }
                 _ => (400, "text/plain", "account and meter".to_string()),
+            },
+            // The panel reports its content height; the window follows it.
+            (Method::Post, "/height") => match (param("px").and_then(|px| px.parse::<f64>().ok()), PANEL_WINDOW.get()) {
+                (Some(px), Some(panel)) => {
+                    let _ = panel.set_size(LogicalSize::new(WIDTH, px.clamp(80.0, 900.0)));
+                    (200, "text/plain", String::new())
+                }
+                _ => (400, "text/plain", "px".to_string()),
             },
             _ => (404, "text/plain", "not found".to_string()),
         };
@@ -57,7 +75,7 @@ fn main() {
     let hub = Arc::new(Hub::open());
     // Bound before the window exists so its first load cannot miss; a taken
     // port is a second instance.
-    let server = Server::http(ADDR).expect("gauge: 127.0.0.1:17380 is taken (already running?)");
+    let server = Server::http(ADDR).expect("headroom: 127.0.0.1:17380 is taken (already running?)");
     let for_server = hub.clone();
     std::thread::spawn(move || serve(server, &for_server));
 
@@ -68,13 +86,14 @@ fn main() {
 
             let url = WebviewUrl::External(format!("http://{ADDR}/").parse().unwrap());
             let panel = WebviewWindowBuilder::new(app, "panel", url)
-                .inner_size(340.0, 460.0)
+                .inner_size(WIDTH, 300.0)
                 .decorations(false)
                 .resizable(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .visible(false)
                 .build()?;
+            let _ = PANEL_WINDOW.set(panel.clone());
             let blurred = panel.clone();
             panel.on_window_event(move |event| {
                 if let WindowEvent::Focused(false) = event {
@@ -83,8 +102,9 @@ fn main() {
                 }
             });
 
-            let quit = MenuItem::with_id(app, "quit", "Quit Gauge", true, None::<&str>)?;
-            let tray = TrayIconBuilder::with_id("gauge")
+            let for_tray = hub.clone();
+            let quit = MenuItem::with_id(app, "quit", "Quit Headroom", true, None::<&str>)?;
+            let tray = TrayIconBuilder::with_id("headroom")
                 .title("…")
                 .menu(&Menu::with_items(app, &[&quit])?)
                 .show_menu_on_left_click(false)
@@ -110,6 +130,7 @@ fn main() {
                     let width = panel.outer_size().map(|s| s.width as f64).unwrap_or(0.0);
                     let _ = panel
                         .set_position(PhysicalPosition::new(at.x + size.width / 2.0 - width / 2.0, at.y + size.height));
+                    for_tray.nudge();
                     let _ = panel.show();
                     let _ = panel.set_focus();
                 })
@@ -120,6 +141,7 @@ fn main() {
                 let mut shown = String::new();
                 loop {
                     hub.tick();
+                    hub.take_notices().iter().for_each(|text| notify(text));
                     let title = hub.title();
                     if title != shown {
                         let _ = tray.set_title(Some(&title));
@@ -132,5 +154,5 @@ fn main() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("gauge failed to start");
+        .expect("headroom failed to start");
 }

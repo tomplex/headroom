@@ -27,6 +27,9 @@ pub struct AccountUsage {
     pub meters: IndexMap<String, Meter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<i64>,
+    /// Why the newest fetch failed, in words for the panel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 // (response field, meter key, label); null fields (seven_day_opus on plans
@@ -63,7 +66,7 @@ pub fn parse_plan_usage(data: &Value) -> AccountUsage {
         for (field, entry) in obj {
             let known = field == "extra_usage" || PLAN_METERS.iter().any(|(f, _, _)| f == field);
             if !known && entry.get("utilization").is_some_and(|u| !u.is_null()) && warned.insert(field.clone()) {
-                eprintln!("gauge: usage endpoint has live unmapped meter {field:?}: {entry}");
+                eprintln!("headroom: usage endpoint has live unmapped meter {field:?}: {entry}");
             }
         }
     }
@@ -86,7 +89,7 @@ pub fn parse_plan_usage(data: &Value) -> AccountUsage {
             meter(format!("Current week ({model} only)"), pct, epoch(lim.get("resets_at"))),
         );
     }
-    AccountUsage { available: !meters.is_empty(), meters, fetched_at: None }
+    AccountUsage { available: !meters.is_empty(), meters, ..Default::default() }
 }
 
 /// `agy usage --json` -> meters: remaining becomes used, session before week
@@ -136,7 +139,7 @@ pub fn parse_antigravity(data: &Value) -> AccountUsage {
         rows.sort_by_key(|r| r.0);
         meters.extend(rows.into_iter().map(|(_, k, m)| (k, m)));
     }
-    AccountUsage { available: true, meters, fetched_at: None }
+    AccountUsage { available: true, meters, ..Default::default() }
 }
 
 /// Annotate each meter with where it is heading.
@@ -198,6 +201,53 @@ pub fn tray_part(id: &str, label: &str, usage: Option<&AccountUsage>, pins: &[St
     let nums: Vec<String> = shown.iter().map(|m| m.percent.to_string()).collect();
     let flame = if shown.iter().any(|m| m.over_pace) { "🔥" } else { "" };
     Some(format!("{label} {}%{flame}", nums.join("/")))
+}
+
+/// Meters that passed 90% or 100% between two readings, as notification text.
+pub fn crossings(prev: &AccountUsage, new: &AccountUsage) -> Vec<String> {
+    let crossed = |key: &String, m: &Meter| {
+        let before = prev.meters.get(key)?.percent;
+        [100, 90].into_iter().find(|&t| before < t && m.percent >= t)?;
+        Some(format!("{} is at {}%", m.label, m.percent))
+    };
+    new.meters.iter().filter_map(|(k, m)| crossed(k, m)).collect()
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct NextUp {
+    pub account: String,
+    /// Set when every account is walled: when this one, the first back, returns.
+    pub walled_until: Option<i64>,
+    pub fable_walled: bool,
+}
+
+/// Which account to start new work on: the one whose week resets soonest
+/// (its budget expires first), skipping walled accounts, and on a first pass
+/// those whose session is on pace to wall within the hour. Everything walled:
+/// the account that is back first. Accounts without a reading are no candidates.
+pub fn next_up(readings: &[(&str, Option<&AccountUsage>)], now: i64) -> Option<NextUp> {
+    let pct = |u: &AccountUsage, key: &str| u.meters.get(key).map_or(0, |m| m.percent);
+    let walled = |u: &AccountUsage| pct(u, "session") >= 100 || pct(u, "week_all") >= 100;
+    let pressured = |u: &AccountUsage| u.meters.get("session").and_then(|m| m.limit_at).is_some_and(|t| t <= now + 3600);
+    let mut ready: Vec<(&str, &AccountUsage)> =
+        readings.iter().filter_map(|&(id, u)| Some((id, u.filter(|u| u.available)?))).collect();
+    ready.sort_by_key(|(_, u)| u.meters.get("week_all").and_then(|m| m.resets_at).unwrap_or(i64::MAX));
+    let pick = |id: &str, u: &AccountUsage, walled_until| NextUp {
+        account: id.to_string(),
+        walled_until,
+        fable_walled: u.meters.iter().any(|(k, m)| k.starts_with("week_fable") && m.percent >= 100),
+    };
+    let open = ready.iter().find(|(_, u)| !walled(u) && !pressured(u)).or_else(|| ready.iter().find(|(_, u)| !walled(u)));
+    if let Some((id, u)) = open {
+        return Some(pick(id, u, None));
+    }
+    // Back when the last of its walling meters resets.
+    let back = |u: &AccountUsage| {
+        let walling = ["session", "week_all"].into_iter().filter_map(|k| u.meters.get(k)).filter(|m| m.percent >= 100);
+        walling.map(|m| m.resets_at.unwrap_or(i64::MAX)).max().unwrap_or(i64::MAX)
+    };
+    let (id, u) = ready.iter().min_by_key(|(_, u)| back(u))?;
+    Some(pick(id, u, Some(back(u))))
 }
 
 #[cfg(test)]
@@ -264,7 +314,7 @@ mod tests {
             ("week_fable".to_string(), meter("f".into(), 80.0, None)),
         ]);
         meters["week_fable"].over_pace = true;
-        let u = AccountUsage { available: true, meters, fetched_at: None };
+        let u = AccountUsage { available: true, meters, ..Default::default() };
         let pin = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(tray_part("a", "A", Some(&u), &[], true).unwrap(), "A 80%🔥");
         assert_eq!(tray_part("a", "A", Some(&u), &pin(&["a/week_all"]), true).unwrap(), "A 42%");
@@ -272,6 +322,47 @@ mod tests {
         assert_eq!(tray_part("a", "A", None, &[], true).unwrap(), "A –");
         assert_eq!(tray_part("g", "G", Some(&u), &[], false), None);
         assert_eq!(tray_part("g", "G", Some(&u), &pin(&["g/week_all"]), false).unwrap(), "G 42%");
+    }
+
+    fn account(meters: &[(&str, f64, Option<i64>)]) -> AccountUsage {
+        let meters = meters.iter().map(|&(k, util, resets)| (k.to_string(), meter(k.into(), util, resets))).collect();
+        AccountUsage { available: true, meters, ..Default::default() }
+    }
+
+    #[test]
+    fn crossings_fire_once_per_threshold_and_never_on_a_first_or_falling_reading() {
+        let at = |pct: f64| account(&[("session", pct, None)]);
+        assert_eq!(crossings(&at(85.0), &at(92.0)), ["session is at 92%"]);
+        assert_eq!(crossings(&at(85.0), &at(100.0)), ["session is at 100%"]);
+        assert!(crossings(&at(92.0), &at(95.0)).is_empty());
+        assert!(crossings(&at(95.0), &at(3.0)).is_empty());
+        assert!(crossings(&AccountUsage::default(), &at(95.0)).is_empty());
+    }
+
+    #[test]
+    fn next_up_drains_the_soonest_reset_and_routes_around_walls() {
+        let soon = account(&[("session", 10.0, None), ("week_all", 40.0, Some(NOW + 86400))]);
+        let later = account(&[("week_all", 5.0, Some(NOW + 5 * 86400))]);
+        let fresh = account(&[("week_all", 0.0, None)]);
+        let next = |r: &[(&str, Option<&AccountUsage>)]| next_up(r, NOW).map(|n| (n.account, n.walled_until));
+        assert_eq!(next(&[("fresh", Some(&fresh)), ("later", Some(&later)), ("soon", Some(&soon))]), Some(("soon".into(), None)));
+        assert_eq!(next(&[("none", None), ("later", Some(&later))]), Some(("later".into(), None)));
+        assert_eq!(next(&[("none", None)]), None);
+
+        let walled = account(&[("session", 100.0, Some(NOW + 7200)), ("week_all", 40.0, Some(NOW + 86400))]);
+        assert_eq!(next(&[("walled", Some(&walled)), ("later", Some(&later))]), Some(("later".into(), None)));
+
+        // Session on pace to wall within the hour: skipped while another is clear, used when none is.
+        let mut hot = account(&[("session", 80.0, Some(NOW + 9000)), ("week_all", 40.0, Some(NOW + 86400))]);
+        hot.meters["session"].limit_at = Some(NOW + 1800);
+        assert_eq!(next(&[("hot", Some(&hot)), ("later", Some(&later))]), Some(("later".into(), None)));
+        assert_eq!(next(&[("hot", Some(&hot)), ("walled", Some(&walled))]), Some(("hot".into(), None)));
+
+        // Everything walled: the first one back, and when.
+        let week_walled = account(&[("week_all", 100.0, Some(NOW + 86400)), ("week_fable", 100.0, None)]);
+        let n = next_up(&[("week", Some(&week_walled)), ("walled", Some(&walled))], NOW).unwrap();
+        assert_eq!((n.account.as_str(), n.walled_until, n.fable_walled), ("walled", Some(NOW + 7200), false));
+        assert!(next_up(&[("week", Some(&week_walled))], NOW).unwrap().fable_walled);
     }
 
     #[test]
