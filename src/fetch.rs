@@ -270,16 +270,17 @@ impl Hub {
         })
     }
 
-    /// Menu-bar text: each Claude account's session percent.
+    /// Menu-bar text: each Claude account's highest meter, the one closest to
+    /// walling. Not the session's: it reads 0% whenever no window is open.
     pub fn title(&self) -> String {
         let cache = self.claude.lock().unwrap();
         let parts: Vec<String> = self
             .accounts
             .iter()
             .map(|a| {
-                let session = cache.get(&a.id).and_then(|s| s.data.as_ref()).filter(|u| u.available);
-                match session {
-                    Some(u) => format!("{} {}%", a.label, u.meters.get("session").map_or(0, |m| m.percent)),
+                let usage = cache.get(&a.id).and_then(|s| s.data.as_ref()).filter(|u| u.available);
+                match usage {
+                    Some(u) => format!("{} {}%", a.label, u.meters.values().map(|m| m.percent).max().unwrap_or(0)),
                     None => format!("{} –", a.label),
                 }
             })
