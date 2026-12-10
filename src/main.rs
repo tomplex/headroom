@@ -2,6 +2,7 @@
 
 mod fetch;
 mod meters;
+mod notify;
 
 use fetch::Hub;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,14 +20,6 @@ const WIDTH: f64 = 340.0;
 
 static HIDDEN_AT_MS: AtomicU64 = AtomicU64::new(0);
 static PANEL_WINDOW: OnceLock<WebviewWindow> = OnceLock::new();
-
-/// The text goes in as an argument, never into the script: meter labels come
-/// from the provider's response.
-fn notify(text: &str) {
-    // shortcut: banners are attributed to Script Editor; a native notification API when that matters.
-    let script = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"Headroom\"", "-e", "end run"];
-    let _ = std::process::Command::new("osascript").args(script).arg(text).status();
-}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
@@ -107,15 +100,18 @@ fn main() {
                 }
             });
 
+            notify::init();
             let for_tray = hub.clone();
             let quit = MenuItem::with_id(app, "quit", "Quit Headroom", true, None::<&str>)?;
             let tray = TrayIconBuilder::with_id("headroom")
                 .title("…")
-                .menu(&Menu::with_items(app, &[&quit])?)
+                .menu(&Menu::with_items(app, &[&MenuItem::with_id(app, "test", "Send Test Notification", true, None::<&str>)?, &quit])?)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| {
-                    if event.id() == "quit" {
-                        app.exit(0);
+                    match event.id().as_ref() {
+                        "quit" => app.exit(0),
+                        "test" => notify::send("Notifications from Headroom look like this."),
+                        _ => {}
                     }
                 })
                 .on_tray_icon_event(move |_tray, event| {
@@ -146,7 +142,7 @@ fn main() {
                 let mut shown = String::new();
                 loop {
                     hub.tick();
-                    hub.take_notices().iter().for_each(|text| notify(text));
+                    hub.take_notices().iter().for_each(|text| notify::send(text));
                     let title = hub.title();
                     if title != shown {
                         let _ = tray.set_title(Some(&title));

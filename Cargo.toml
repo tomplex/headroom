@@ -16,3 +16,7 @@ sha2 = "0.10"
 ureq = { version = "2", features = ["json"] }
 tiny_http = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
+block2 = "0.6"

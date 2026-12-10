@@ -14,7 +14,8 @@ projections, and serves the readings on `127.0.0.1:17380`.
 - "Start new work on …" names the account whose week resets soonest, skipping
   walled accounts and, while another is clear, one whose session is on pace
   to wall within the hour.
-- A notification fires when a meter passes 90% and 100%.
+- A notification fires when a meter passes 90% and 100%. The menu-bar
+  item's right-click menu sends a test one.
 - Opening the panel refreshes any reading not attempted in the last minute.
 - An account whose sign-in expired says so. Headroom never refreshes a token:
   a running Claude Code session on that account does.
