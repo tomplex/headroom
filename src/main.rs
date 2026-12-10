@@ -1,0 +1,119 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod fetch;
+mod meters;
+
+use fetch::Hub;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{PhysicalPosition, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tiny_http::{Header, Method, Response, Server};
+
+const ADDR: &str = "127.0.0.1:17380";
+const PANEL: &str = include_str!("../dist/index.html");
+
+static HIDDEN_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+fn serve(server: Server, hub: &Hub) {
+    for req in server.incoming_requests() {
+        let (path, query) = req.url().split_once('?').unwrap_or((req.url(), ""));
+        let (status, kind, body) = match (req.method(), path) {
+            (Method::Get, "/") => (200, "text/html; charset=utf-8", PANEL.to_string()),
+            (Method::Get, "/usage") => (200, "application/json", hub.snapshot().to_string()),
+            (Method::Post, "/refresh") => {
+                let id = query.split('&').find_map(|kv| kv.strip_prefix("account="));
+                match hub.accounts.iter().find(|a| Some(a.id.as_str()) == id) {
+                    Some(acct) => {
+                        let usage = hub.refresh(acct).unwrap_or_default();
+                        (200, "application/json", serde_json::to_string(&usage).unwrap())
+                    }
+                    None => (404, "text/plain", "unknown account".to_string()),
+                }
+            }
+            _ => (404, "text/plain", "not found".to_string()),
+        };
+        let header = Header::from_bytes("Content-Type", kind).unwrap();
+        let _ = req.respond(Response::from_string(body).with_status_code(status).with_header(header));
+    }
+}
+
+fn main() {
+    let hub = Arc::new(Hub::open());
+    // Bound before the window exists so its first load cannot miss; a taken
+    // port is a second instance.
+    let server = Server::http(ADDR).expect("gauge: 127.0.0.1:17380 is taken (already running?)");
+    let for_server = hub.clone();
+    std::thread::spawn(move || serve(server, &for_server));
+
+    tauri::Builder::default()
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let url = WebviewUrl::External(format!("http://{ADDR}/").parse().unwrap());
+            let panel = WebviewWindowBuilder::new(app, "panel", url)
+                .inner_size(340.0, 460.0)
+                .decorations(false)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .visible(false)
+                .build()?;
+            let blurred = panel.clone();
+            panel.on_window_event(move |event| {
+                if let WindowEvent::Focused(false) = event {
+                    let _ = blurred.hide();
+                    HIDDEN_AT_MS.store(now_ms(), Ordering::Relaxed);
+                }
+            });
+
+            let quit = MenuItem::with_id(app, "quit", "Quit Gauge", true, None::<&str>)?;
+            let tray = TrayIconBuilder::with_id("gauge")
+                .title("…")
+                .menu(&Menu::with_items(app, &[&quit])?)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| {
+                    if event.id() == "quit" {
+                        app.exit(0);
+                    }
+                })
+                .on_tray_icon_event(move |_tray, event| {
+                    let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } =
+                        event
+                    else {
+                        return;
+                    };
+                    // The click that should close the panel blurs it first:
+                    // without this it would hide and reopen.
+                    if now_ms() - HIDDEN_AT_MS.load(Ordering::Relaxed) < 300 {
+                        return;
+                    }
+                    let scale = panel.scale_factor().unwrap_or(1.0);
+                    let at = rect.position.to_physical::<f64>(scale);
+                    let size = rect.size.to_physical::<f64>(scale);
+                    let width = panel.outer_size().map(|s| s.width as f64).unwrap_or(0.0);
+                    let _ = panel
+                        .set_position(PhysicalPosition::new(at.x + size.width / 2.0 - width / 2.0, at.y + size.height));
+                    let _ = panel.show();
+                    let _ = panel.set_focus();
+                })
+                .build(app)?;
+
+            let hub = hub.clone();
+            std::thread::spawn(move || loop {
+                hub.tick();
+                let _ = tray.set_title(Some(hub.title()));
+                std::thread::sleep(Duration::from_secs(15));
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("gauge failed to start");
+}

@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gauge</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1c1c1e; --dim: #6e6e73; --bg: #f5f5f7; --track: #d9d9de; --ok: #2f9e5b; --warn: #c98a00; --bad: #d1372f; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #f2f2f7; --dim: #98989f; --bg: #1c1c1e; --track: #3a3a3c; --ok: #3ecf7a; --warn: #f0b429; --bad: #ff5f56; } }
+  body { margin: 0; padding: 12px 14px; background: var(--bg); color: var(--fg); font: 12px/1.4 -apple-system, system-ui, sans-serif; -webkit-user-select: none; user-select: none; cursor: default; }
+  h2 { margin: 12px 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); display: flex; justify-content: space-between; }
+  h2:first-child { margin-top: 0; }
+  h2 small { font-weight: 400; text-transform: none; letter-spacing: 0; }
+  .meter { margin-bottom: 8px; }
+  .stale { opacity: .5; }
+  .row { display: flex; justify-content: space-between; gap: 8px; }
+  .row b { font-weight: 500; }
+  .num { font-variant-numeric: tabular-nums; }
+  .bar { height: 5px; border-radius: 3px; background: var(--track); margin: 3px 0 2px; overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 3px; }
+  .sub { color: var(--dim); font-size: 11px; }
+  .none { color: var(--dim); }
+</style>
+<body></body>
+<script>
+const STALE_S = 900;
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function until(t, now) {
+  const s = t - now;
+  if (s <= 0) return "now";
+  if (s < 3600) return `${Math.ceil(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.round(s % 3600 / 60)}m`;
+  return new Date(t * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+}
+function note(key, m, now) {
+  const parts = [];
+  if (m.resets_at) parts.push(`resets ${until(m.resets_at, now)}`);
+  const ends = [m.projected_percent, m.projected_recent].filter(v => v != null).sort((a, b) => a - b);
+  if (ends.length) parts.push(`on pace for ${ends[0] === ends.at(-1) ? ends[0] : `${ends[0]}–${ends.at(-1)}`}%`);
+  if (m.limit_at) parts.push(`walls ~${clock(m.limit_at)}`);
+  // Fable budget on pace to go unused with the reset under 48h out.
+  const waste = key.startsWith("week_fable") && m.projected_percent != null && m.projected_percent < 100 && m.resets_at && m.resets_at - now < 172800;
+  return (m.hot ? "🔥 " : waste ? "💤 " : "") + parts.join(" · ");
+}
+function section(title, usage, now) {
+  const out = [el("h2")];
+  out[0].append(el("span", "", title));
+  if (!usage.available) return out.concat(el("div", "none", "no reading"));
+  const stale = now - usage.fetched_at > STALE_S;
+  if (stale) out[0].append(el("small", "", `as of ${clock(usage.fetched_at)}`));
+  for (const [key, m] of Object.entries(usage.meters)) {
+    const box = el("div", stale ? "meter stale" : "meter"), row = el("div", "row"), bar = el("div", "bar"), fill = el("i");
+    row.append(el("b", "", m.label), el("span", "num", `${m.percent}%`));
+    fill.style.width = `${Math.min(100, m.percent)}%`;
+    fill.style.background = `var(--${m.percent >= 100 ? "bad" : m.percent >= 80 || m.limit_at ? "warn" : "ok"})`;
+    bar.append(fill);
+    box.append(row, bar, el("div", "sub", note(key, m, now)));
+    out.push(box);
+  }
+  return out;
+}
+async function draw() {
+  let data;
+  try { data = await (await fetch("/usage")).json(); } catch { return; }
+  const now = Date.now() / 1000;
+  const nodes = data.accounts.flatMap(a => section(`Claude ${a.label}`, data.claude[a.id], now));
+  if (data.antigravity.available) nodes.push(...section("Gemini", data.antigravity, now));
+  document.body.replaceChildren(...nodes);
+}
+draw();
+setInterval(draw, 5000);
+</script>
