@@ -1,7 +1,7 @@
 //! Impure: credentials, the two provider fetches, the sample store, and the
 //! Hub that holds the last reading per account.
 
-use crate::meters::{attach_projections, parse_antigravity, parse_plan_usage, AccountUsage};
+use crate::meters::{attach_projections, parse_antigravity, parse_plan_usage, tray_part, AccountUsage};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -168,6 +168,8 @@ pub struct Hub {
     db: Mutex<Connection>,
     claude: Mutex<HashMap<String, Slot>>,
     antigravity: Mutex<Slot>,
+    // "account/meter" keys shown in the menu bar; pins.json beside the db.
+    pins: Mutex<Vec<String>>,
     // One provider call at a time: the ticker and POST /refresh never race a
     // duplicate into an endpoint that 429s readily.
     fetching: Mutex<()>,
@@ -193,8 +195,10 @@ impl Hub {
         )
         .expect("create usage_samples");
         db.execute("DELETE FROM usage_samples WHERE at < ?", [now() as i64 - 14 * 86400]).expect("prune");
+        let pins = std::fs::read_to_string(dir.join("pins.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
         Hub {
             accounts,
+            pins: Mutex::new(pins.unwrap_or_default()),
             db: Mutex::new(db),
             claude: Mutex::default(),
             antigravity: Mutex::default(),
@@ -267,25 +271,32 @@ impl Hub {
             "accounts": self.accounts,
             "claude": claude,
             "antigravity": self.antigravity.lock().unwrap().data.clone().unwrap_or_default(),
+            "pins": *self.pins.lock().unwrap(),
         })
     }
 
-    /// Menu-bar text: each Claude account's highest meter, the one closest to
-    /// walling. Not the session's: it reads 0% whenever no window is open.
+    /// Pin a meter to the menu bar, or unpin it.
+    pub fn toggle_pin(&self, account: &str, meter: &str) {
+        let key = format!("{account}/{meter}");
+        let mut pins = self.pins.lock().unwrap();
+        match pins.iter().position(|p| *p == key) {
+            Some(i) => drop(pins.remove(i)),
+            None => pins.push(key),
+        }
+        let _ = std::fs::write(home().join(".config/gauge/pins.json"), serde_json::to_string(&*pins).unwrap());
+    }
+
+    /// Menu-bar text: each Claude account's pinned meters, else its highest
+    /// (the one closest to walling); Gemini only when pinned.
     pub fn title(&self) -> String {
+        let pins = self.pins.lock().unwrap();
         let cache = self.claude.lock().unwrap();
-        let parts: Vec<String> = self
+        let agy = self.antigravity.lock().unwrap();
+        let claude = self
             .accounts
             .iter()
-            .map(|a| {
-                let usage = cache.get(&a.id).and_then(|s| s.data.as_ref()).filter(|u| u.available);
-                match usage {
-                    Some(u) => format!("{} {}%", a.label, u.meters.values().map(|m| m.percent).max().unwrap_or(0)),
-                    None => format!("{} –", a.label),
-                }
-            })
-            .collect();
-        parts.join("  ")
+            .filter_map(|a| tray_part(&a.id, &a.label, cache.get(&a.id).and_then(|s| s.data.as_ref()), &pins, true));
+        claude.chain(tray_part("antigravity", "G", agy.data.as_ref(), &pins, false)).collect::<Vec<_>>().join("  ")
     }
 }
 

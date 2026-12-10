@@ -24,11 +24,13 @@ fn now_ms() -> u64 {
 fn serve(server: Server, hub: &Hub) {
     for req in server.incoming_requests() {
         let (path, query) = req.url().split_once('?').unwrap_or((req.url(), ""));
+        // shortcut: no percent-decoding, ids and meter keys are slugs; decode when one is not.
+        let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='));
         let (status, kind, body) = match (req.method(), path) {
             (Method::Get, "/") => (200, "text/html; charset=utf-8", PANEL.to_string()),
             (Method::Get, "/usage") => (200, "application/json", hub.snapshot().to_string()),
             (Method::Post, "/refresh") => {
-                let id = query.split('&').find_map(|kv| kv.strip_prefix("account="));
+                let id = param("account");
                 match hub.accounts.iter().find(|a| Some(a.id.as_str()) == id) {
                     Some(acct) => {
                         let usage = hub.refresh(acct).unwrap_or_default();
@@ -37,6 +39,13 @@ fn serve(server: Server, hub: &Hub) {
                     None => (404, "text/plain", "unknown account".to_string()),
                 }
             }
+            (Method::Post, "/pin") => match (param("account"), param("meter")) {
+                (Some(account), Some(meter)) => {
+                    hub.toggle_pin(account, meter);
+                    (200, "application/json", hub.snapshot().to_string())
+                }
+                _ => (400, "text/plain", "account and meter".to_string()),
+            },
             _ => (404, "text/plain", "not found".to_string()),
         };
         let header = Header::from_bytes("Content-Type", kind).unwrap();
@@ -107,10 +116,18 @@ fn main() {
                 .build(app)?;
 
             let hub = hub.clone();
-            std::thread::spawn(move || loop {
-                hub.tick();
-                let _ = tray.set_title(Some(hub.title()));
-                std::thread::sleep(Duration::from_secs(15));
+            std::thread::spawn(move || {
+                let mut shown = String::new();
+                loop {
+                    hub.tick();
+                    let title = hub.title();
+                    if title != shown {
+                        let _ = tray.set_title(Some(&title));
+                        shown = title;
+                    }
+                    // Short, so a pin clicked in the panel shows at once.
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             });
             Ok(())
         })

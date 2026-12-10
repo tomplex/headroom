@@ -16,6 +16,8 @@ pub struct Meter {
     pub projected_recent: Option<i64>,
     pub limit_at: Option<i64>,
     pub hot: bool,
+    /// On pace to pass 100% before the reset, by either projection.
+    pub over_pace: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -162,6 +164,7 @@ pub fn attach_projections(
         let elapsed = now - window_start;
         if elapsed <= window && elapsed >= window * 0.05 {
             m.projected_percent = Some((m.utilization * window / elapsed).round_ties_even() as i64);
+            m.over_pace = m.projected_percent > Some(100);
         }
         let samples = samples_for(key, window_start.max(now - slope_win) as i64);
         let (Some(&(t0, p0)), Some(&(t1, p1))) = (samples.first(), samples.last()) else { continue };
@@ -171,11 +174,30 @@ pub fn attach_projections(
         let rate = (p1 - p0) / (t1 - t0) as f64;
         m.projected_recent = Some((m.utilization + rate * (resets_at - now)).round_ties_even() as i64);
         m.hot = rate >= 2.0 * 100.0 / window;
+        m.over_pace |= m.hot;
         let eta = now.max(now + (100.0 - m.utilization) / rate);
         if eta < resets_at {
             m.limit_at = Some(eta as i64);
         }
     }
+}
+
+/// One account's menu-bar text: its pinned meters ("id/meter" in `pins`), or
+/// its highest when none is pinned. `always` is false for an account that
+/// shows only when pinned.
+pub fn tray_part(id: &str, label: &str, usage: Option<&AccountUsage>, pins: &[String], always: bool) -> Option<String> {
+    let meters = usage.filter(|u| u.available).map(|u| &u.meters);
+    let mut shown: Vec<&Meter> =
+        meters.iter().flat_map(|m| m.iter()).filter(|(k, _)| pins.contains(&format!("{id}/{k}"))).map(|(_, m)| m).collect();
+    if shown.is_empty() && always {
+        shown.extend(meters.and_then(|m| m.values().max_by_key(|m| m.percent)));
+    }
+    if shown.is_empty() {
+        return always.then(|| format!("{label} –"));
+    }
+    let nums: Vec<String> = shown.iter().map(|m| m.percent.to_string()).collect();
+    let flame = if shown.iter().any(|m| m.over_pace) { "🔥" } else { "" };
+    Some(format!("{label} {}%{flame}", nums.join("/")))
 }
 
 #[cfg(test)]
@@ -236,10 +258,27 @@ mod tests {
     }
 
     #[test]
+    fn tray_shows_pins_else_the_highest_and_flames_on_what_it_shows() {
+        let mut meters = IndexMap::from([
+            ("week_all".to_string(), meter("a".into(), 42.0, None)),
+            ("week_fable".to_string(), meter("f".into(), 80.0, None)),
+        ]);
+        meters["week_fable"].over_pace = true;
+        let u = AccountUsage { available: true, meters, fetched_at: None };
+        let pin = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(tray_part("a", "A", Some(&u), &[], true).unwrap(), "A 80%🔥");
+        assert_eq!(tray_part("a", "A", Some(&u), &pin(&["a/week_all"]), true).unwrap(), "A 42%");
+        assert_eq!(tray_part("a", "A", Some(&u), &pin(&["a/week_fable", "a/week_all", "b/x"]), true).unwrap(), "A 42/80%🔥");
+        assert_eq!(tray_part("a", "A", None, &[], true).unwrap(), "A –");
+        assert_eq!(tray_part("g", "G", Some(&u), &[], false), None);
+        assert_eq!(tray_part("g", "G", Some(&u), &pin(&["g/week_all"]), false).unwrap(), "G 42%");
+    }
+
+    #[test]
     fn average_pace() {
         // Halfway through the 5h window at 60% -> on pace for 120%.
         let m = project(session(60.0, Some(NOW + 9000)), &[]);
-        assert_eq!((m.projected_percent, m.limit_at), (Some(120), None));
+        assert_eq!((m.projected_percent, m.limit_at, m.over_pace), (Some(120), None, true));
         // 10 minutes in (3% elapsed) the ratio explodes.
         assert_eq!(project(session(2.0, Some(NOW + 5 * 3600 - 600)), &[]).projected_percent, None);
         assert_eq!(project(session(50.0, None), &[]).projected_percent, None);

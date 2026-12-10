@@ -8,7 +8,9 @@
   h2 { margin: 12px 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); display: flex; justify-content: space-between; }
   h2:first-child { margin-top: 0; }
   h2 small { font-weight: 400; text-transform: none; letter-spacing: 0; }
-  .meter { margin-bottom: 8px; }
+  .meter { margin-bottom: 8px; cursor: pointer; }
+  .pinned b::before { content: "● "; color: var(--ok); }
+  footer { margin-top: 12px; color: var(--dim); font-size: 11px; }
   .stale { opacity: .5; }
   .row { display: flex; justify-content: space-between; gap: 8px; }
   .row b { font-weight: 500; }
@@ -38,21 +40,22 @@ function note(key, m, now) {
   if (m.limit_at) parts.push(`walls ~${clock(m.limit_at)}`);
   // Fable budget on pace to go unused with the reset under 48h out.
   const waste = key.startsWith("week_fable") && m.projected_percent != null && m.projected_percent < 100 && m.resets_at && m.resets_at - now < 172800;
-  return (m.hot ? "🔥 " : waste ? "💤 " : "") + parts.join(" · ");
+  return (m.over_pace ? "🔥 " : waste ? "💤 " : "") + parts.join(" · ");
 }
-function section(title, usage, now) {
+function section(title, id, usage, pins, now) {
   const out = [el("h2")];
   out[0].append(el("span", "", title));
   if (!usage.available) return out.concat(el("div", "none", "no reading"));
   const stale = now - usage.fetched_at > STALE_S;
   if (stale) out[0].append(el("small", "", `as of ${clock(usage.fetched_at)}`));
   for (const [key, m] of Object.entries(usage.meters)) {
-    const box = el("div", stale ? "meter stale" : "meter"), row = el("div", "row"), bar = el("div", "bar"), fill = el("i");
+    const box = el("div", `meter${stale ? " stale" : ""}${pins.has(`${id}/${key}`) ? " pinned" : ""}`), row = el("div", "row"), bar = el("div", "bar"), fill = el("i");
     row.append(el("b", "", m.label), el("span", "num", `${m.percent}%`));
     fill.style.width = `${Math.min(100, m.percent)}%`;
     fill.style.background = `var(--${m.percent >= 100 ? "bad" : m.percent >= 80 || m.limit_at ? "warn" : "ok"})`;
     bar.append(fill);
     box.append(row, bar, el("div", "sub", note(key, m, now)));
+    box.onclick = () => fetch(`/pin?account=${id}&meter=${key}`, { method: "POST" }).then(draw);
     out.push(box);
   }
   return out;
@@ -61,8 +64,10 @@ async function draw() {
   let data;
   try { data = await (await fetch("/usage")).json(); } catch { return; }
   const now = Date.now() / 1000;
-  const nodes = data.accounts.flatMap(a => section(`Claude ${a.label}`, data.claude[a.id], now));
-  if (data.antigravity.available) nodes.push(...section("Gemini", data.antigravity, now));
+  const pins = new Set(data.pins);
+  const nodes = data.accounts.flatMap(a => section(`Claude ${a.label}`, a.id, data.claude[a.id], pins, now));
+  if (data.antigravity.available) nodes.push(...section("Gemini", "antigravity", data.antigravity, pins, now));
+  nodes.push(el("footer", "", "Click a meter to show it in the menu bar."));
   document.body.replaceChildren(...nodes);
 }
 draw();
