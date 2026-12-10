@@ -37,7 +37,12 @@ fn serve(server: Server, hub: &Hub) {
         let (path, query) = req.url().split_once('?').unwrap_or((req.url(), ""));
         // shortcut: no percent-decoding, ids and meter keys are slugs; decode when one is not.
         let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='));
+        // A web page in the user's browser can reach this port: one posting
+        // from another origin, or reading through a rebound hostname, is refused.
+        let header = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
+        let ours = header("Host") == Some(ADDR) && header("Origin").map_or(true, |o| o.strip_prefix("http://") == Some(ADDR));
         let (status, kind, body) = match (req.method(), path) {
+            _ if !ours => (403, "text/plain", "forbidden".to_string()),
             (Method::Get, "/") => (200, "text/html; charset=utf-8", PANEL.to_string()),
             (Method::Get, "/usage") => (200, "application/json", hub.snapshot().to_string()),
             (Method::Post, "/refresh") => {
@@ -57,7 +62,7 @@ fn serve(server: Server, hub: &Hub) {
                 _ => (400, "text/plain", "account and meter".to_string()),
             },
             // The panel reports its content height; the window follows it.
-            (Method::Post, "/height") => match (param("px").and_then(|px| px.parse::<f64>().ok()), PANEL_WINDOW.get()) {
+            (Method::Post, "/height") => match (param("px").and_then(|px| px.parse::<f64>().ok()).filter(|px| px.is_finite()), PANEL_WINDOW.get()) {
                 (Some(px), Some(panel)) => {
                     let _ = panel.set_size(LogicalSize::new(WIDTH, px.clamp(80.0, 900.0)));
                     (200, "text/plain", String::new())

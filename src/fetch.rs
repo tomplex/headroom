@@ -50,10 +50,11 @@ fn run(mut cmd: Command, secs: u64) -> Result<String, String> {
     let mut child =
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let mut stdout = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
+    let (sent, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut s = String::new();
         let _ = stdout.read_to_string(&mut s);
-        s
+        let _ = sent.send(s);
     });
     let deadline = Instant::now() + Duration::from_secs(secs);
     let status = loop {
@@ -67,7 +68,8 @@ fn run(mut cmd: Command, secs: u64) -> Result<String, String> {
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     };
-    let out = reader.join().unwrap_or_default();
+    // Not a join: a grandchild that inherited stdout keeps the pipe open past the child's exit.
+    let out = read.recv_timeout(Duration::from_secs(2)).map_err(|_| "output never closed".to_string())?;
     if status.success() { Ok(out) } else { Err(format!("{status}")) }
 }
 
@@ -281,6 +283,8 @@ impl Hub {
             slot.tried_at = now();
             slot.next_at = slot.tried_at + if fetched.is_some() { REFRESH_S } else { RETRY_S };
             if let Some(mut usage) = fetched {
+                let crossed = slot.data.iter().flat_map(|prev| crossings(prev, &usage));
+                self.notices.lock().unwrap().extend(crossed.map(|text| format!("Gemini: {text}")));
                 usage.fetched_at = usage.available.then(|| now() as i64);
                 slot.data = Some(usage);
             }
@@ -319,7 +323,8 @@ impl Hub {
     /// Menu-bar text: each Claude account's pinned meters, else its highest
     /// (the one closest to walling); Gemini only when pinned.
     pub fn title(&self) -> String {
-        let pins = self.pins.lock().unwrap();
+        // A copy, released at once: snapshot() takes claude before pins.
+        let pins = self.pins.lock().unwrap().clone();
         let cache = self.claude.lock().unwrap();
         let agy = self.antigravity.lock().unwrap();
         let claude = self

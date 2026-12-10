@@ -226,8 +226,13 @@ pub struct NextUp {
 /// those whose session is on pace to wall within the hour. Everything walled:
 /// the account that is back first. Accounts without a reading are no candidates.
 pub fn next_up(readings: &[(&str, Option<&AccountUsage>)], now: i64) -> Option<NextUp> {
-    let pct = |u: &AccountUsage, key: &str| u.meters.get(key).map_or(0, |m| m.percent);
-    let walled = |u: &AccountUsage| pct(u, "session") >= 100 || pct(u, "week_all") >= 100;
+    // A reading can outlive its window (sign-in expired overnight): a meter
+    // whose reset has passed walls nothing.
+    fn walling(u: &AccountUsage, now: i64) -> Vec<&Meter> {
+        let live = |m: &&Meter| m.percent >= 100 && m.resets_at.map_or(true, |r| r > now);
+        ["session", "week_all"].into_iter().filter_map(|k| u.meters.get(k)).filter(live).collect()
+    }
+    let walled = |u: &AccountUsage| !walling(u, now).is_empty();
     let pressured = |u: &AccountUsage| u.meters.get("session").and_then(|m| m.limit_at).is_some_and(|t| t <= now + 3600);
     let mut ready: Vec<(&str, &AccountUsage)> =
         readings.iter().filter_map(|&(id, u)| Some((id, u.filter(|u| u.available)?))).collect();
@@ -242,10 +247,7 @@ pub fn next_up(readings: &[(&str, Option<&AccountUsage>)], now: i64) -> Option<N
         return Some(pick(id, u, None));
     }
     // Back when the last of its walling meters resets.
-    let back = |u: &AccountUsage| {
-        let walling = ["session", "week_all"].into_iter().filter_map(|k| u.meters.get(k)).filter(|m| m.percent >= 100);
-        walling.map(|m| m.resets_at.unwrap_or(i64::MAX)).max().unwrap_or(i64::MAX)
-    };
+    let back = |u: &AccountUsage| walling(u, now).iter().map(|m| m.resets_at.unwrap_or(i64::MAX)).max().unwrap_or(i64::MAX);
     let (id, u) = ready.iter().min_by_key(|(_, u)| back(u))?;
     Some(pick(id, u, Some(back(u))))
 }
@@ -351,6 +353,9 @@ mod tests {
 
         let walled = account(&[("session", 100.0, Some(NOW + 7200)), ("week_all", 40.0, Some(NOW + 86400))]);
         assert_eq!(next(&[("walled", Some(&walled)), ("later", Some(&later))]), Some(("later".into(), None)));
+
+        let was_walled = account(&[("session", 100.0, Some(NOW - 60)), ("week_all", 40.0, Some(NOW + 86400))]);
+        assert_eq!(next(&[("was", Some(&was_walled)), ("later", Some(&later))]), Some(("was".into(), None)));
 
         // Session on pace to wall within the hour: skipped while another is clear, used when none is.
         let mut hot = account(&[("session", 80.0, Some(NOW + 9000)), ("week_all", 40.0, Some(NOW + 86400))]);

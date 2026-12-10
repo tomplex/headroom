@@ -24,5 +24,5 @@ cat > "$plist" <<PLIST
 </dict></plist>
 PLIST
 launchctl bootout "$domain" "$plist" 2>/dev/null || true
-launchctl bootstrap "$domain" "$plist"
+launchctl bootstrap "$domain" "$plist" || open "$app"
 echo "Headroom installed: $app (starts at login)"
